@@ -10,7 +10,7 @@
     tools: PO.DEFAULT_TOOLS.map(t => ({ ...t })),
     materials: PO.DEFAULT_MATERIALS.map(m => ({ ...m })),
     units: 'in',
-    keys: { mode: 'command', aliases: null },      // null = the defaults below
+    keys: { mode: 'command', aliases: null, pauseMs: 250 },      // null = the defaults below
     nest: { gap: 0.5, margin: 0.375, rotate: true, rotateMode: 'quarter' },
     ai: { key: '', model: 'claude-sonnet-4-5' },
     /* Holding tabs. Off by default: a program that silently left bridges in it
@@ -23,6 +23,8 @@
        the best clean cut found for 1/8" acrylic at 60 %; 50 mm/s is the
        controller's idle (travel) speed after the Y-axis grinding fix. */
     laser: { speed: 28, travel: 50, dedupe: true },
+    // which of the nine points X and Y refer to: 1 is the bottom-left corner
+    ui: { anchor: 1 },
   };
   let S = loadSettings();
   function loadSettings() {
@@ -32,6 +34,8 @@
         ...DEFAULT_SETTINGS, ...j,
         machine: { ...DEFAULT_SETTINGS.machine, ...(j.machine || {}) },
         tabs: { ...DEFAULT_SETTINGS.tabs, ...(j.tabs || {}) },
+        keys: { ...DEFAULT_SETTINGS.keys, ...(j.keys || {}) },
+        ui: { ...DEFAULT_SETTINGS.ui, ...(j.ui || {}) },
         laser: { ...DEFAULT_SETTINGS.laser, ...(j.laser || {}) },
         snap: { ...DEFAULT_SETTINGS.snap, ...(j.snap || {}), types: { ...DEFAULT_SETTINGS.snap.types, ...((j.snap || {}).types || {}) } },
       };
@@ -99,7 +103,7 @@
     osnap: { label: 'Object snap on/off', run: () => { S.snap.on = !S.snap.on; saveSettings(); syncSnapUI(); toast('Object snap ' + (S.snap.on ? 'on' : 'off')); } },
   };
   const DEFAULT_ALIASES = {
-    L: 'line', PL: 'line', POL: 'polygon', REC: 'rect', RECTANG: 'rect',
+    L: 'line', PL: 'line', POL: 'polygon', R: 'rect', REC: 'rect', RECT: 'rect', RECTANG: 'rect',
     C: 'circle', A: 'arc', EL: 'ellipse', SPL: 'spline', T: 'text',
     DIM: 'dim', DI: 'measure', DIST: 'measure',
     TR: 'trim', EX: 'extend', J: 'join', E: 'erase', ERASE: 'erase',
@@ -169,9 +173,12 @@
   /* No Enter needed. A typed shortcut runs the moment nothing longer could
      follow it (UNI is only Union); when something could (C, then CO or CHA),
      it runs after a short pause instead. Enter or Space still run it at once.
-     Pressing Enter after every letter was too many keys for the operator. */
+     Pressing Enter after every letter was too many keys for the operator.
+     600 ms felt like the app had missed the key - R for a rectangle sat there
+     and nothing happened. 250 is still long enough to finish RO or REC at
+     speed, and Settings > Keyboard tunes it per operator. */
   let cmdTimer = null;
-  const CMD_PAUSE_MS = 600;
+  const cmdPause = () => { const v = S.keys && +S.keys.pauseMs; return v > 0 ? v : 250; };
   function stopCmdTimer() { if (cmdTimer) { clearTimeout(cmdTimer); cmdTimer = null; } }
   function runTyped() { stopCmdTimer(); const c = cmdBuf; cmdBuf = ''; showCmd(); runCommand(c); draw(); }
   function autoRunCmd() {
@@ -182,7 +189,7 @@
     const longer = Object.keys(map).some(k => k.length > cmdBuf.length && k.startsWith(cmdBuf));
     if (!longer) { runTyped(); return; }
     const typed = cmdBuf;
-    cmdTimer = setTimeout(() => { cmdTimer = null; if (cmdBuf === typed) runTyped(); }, CMD_PAUSE_MS);
+    cmdTimer = setTimeout(() => { cmdTimer = null; if (cmdBuf === typed) runTyped(); }, cmdPause());
   }
   function runCommand(raw) {
     const name = String(raw || '').trim().toUpperCase();
@@ -202,7 +209,7 @@
 
   // ---------- job state ----------
   let job = newJob();
-  function newJob() { return { shapes: [], dims: [], material: { name: S.materials[0].name, thickness: S.materials[0].thickness }, cutThrough: 0, nextId: 1 }; }
+  function newJob() { return { shapes: [], dims: [], material: { name: S.materials[0].name, thickness: S.materials[0].thickness }, cutThrough: 0, drop: { on: false, x: 0, y: 0, w: 24, h: 24 }, nextId: 1 }; }
   let sel = new Set();
   let undoStack = [], redoStack = [];
   function snapshot() { undoStack.push(JSON.stringify(job)); if (undoStack.length > 60) undoStack.shift(); redoStack = []; }
@@ -472,6 +479,21 @@
     if (!orthoOn) { const s = snapV(); if (s) return { x: Math.round(p.x / s) * s, y: Math.round(p.y / s) * s }; }
     return p;
   }
+  /* The first point of a polygon still being drawn. It is not a shape yet, so
+     snapLoops cannot see it, and closing the outline meant clicking within 4
+     screen pixels of it - a target the size of the cursor's own tip. Missing
+     it added a 24th point instead of closing the part, and the operator could
+     not tell which had happened until the shape was finished. Fed in as an
+     endpoint snap, the cursor grabs it from the usual distance, the green
+     endpoint marker says so, and the existing close test then matches exactly.
+     Only the FIRST point: offering the previous one would pull a new point
+     back onto the last one and lay down a zero-length side. */
+  function drawingSnapPts() {
+    if (!drawing || !drawing.pts || drawing.pts.length < 2) return [];
+    if (drawing.kind !== 'poly' && drawing.kind !== 'pline' && drawing.kind !== 'spline') return [];
+    const f = drawing.pts[0];
+    return [{ x: f.x, y: f.y, type: 'endpoint', ref: 'drawing-start' }];
+  }
   // legacy grid-only snap, still used where there is no anchor context
   function snap(p) { const s = snapV(); if (!s) return p; return { x: Math.round(p.x / s) * s, y: Math.round(p.y / s) * s }; }
   const SNAP_COLOR = { endpoint: '#41c77a', midpoint: '#4da3ff', center: '#ffb84d', quadrant: '#d38cff', intersection: '#ff5c5c', on: '#9aa3ad', grid: '#5a6473' };
@@ -505,6 +527,24 @@
     for (let i = 0; i * major <= m.bedH + 1e-9; i++) { const y = i * major; const p = W2S({ x: 0, y }); ctx.fillText(tick(y), bl.x - 30 * dpr, p.y - 2); }
     // origin marker
     ctx.fillStyle = '#ff5c5c'; ctx.beginPath(); ctx.arc(bl.x, bl.y, 4 * dpr, 0, Math.PI * 2); ctx.fill();
+    /* The drop: the offcut actually clamped to the bed. The machine still
+       works in bed coordinates - the drop moves nothing and changes no
+       program - it only shows where there is material, because parts laid out
+       on an empty bed and cut on a drop is how a sheet gets ruined. The fill
+       is translucent so the grid still reads through it. */
+    const dr = dropRect();
+    if (dr) {
+      const a = W2S({ x: dr.x0, y: dr.y0 }), b = W2S({ x: dr.x1, y: dr.y1 });
+      ctx.fillStyle = 'rgba(255,184,77,0.10)';
+      ctx.fillRect(a.x, b.y, b.x - a.x, a.y - b.y);
+      ctx.save();
+      ctx.setLineDash([7 * dpr, 5 * dpr]);
+      ctx.strokeStyle = '#ffb84d'; ctx.lineWidth = 2;
+      ctx.strokeRect(a.x, b.y, b.x - a.x, a.y - b.y);
+      ctx.restore();
+      ctx.fillStyle = '#ffb84d'; ctx.font = `${11 * dpr}px system-ui`;
+      ctx.fillText(`drop ${fmtIn(dr.x1 - dr.x0)} \u00d7 ${fmtIn(dr.y1 - dr.y0)} ${uLabel()}`, a.x + 5 * dpr, b.y + 14 * dpr);
+    }
     drawPicture();
     // shapes
     const showPaths = $('#chkPaths').checked, showKerf = $('#chkKerf').checked;
@@ -573,6 +613,17 @@
       if (drawing.kind === 'ellipse') { const c = W2S(drawing.a); const rx = Math.abs(drawing.b.x - drawing.a.x) * view.scale, ry = Math.abs(drawing.b.y - drawing.a.y) * view.scale; if (rx > 0.5 && ry > 0.5) { ctx.beginPath(); ctx.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2); ctx.stroke(); } dimLabel(drawing.b, `${fmtIn(Math.abs(drawing.b.x - drawing.a.x) * 2)} × ${fmtIn(Math.abs(drawing.b.y - drawing.a.y) * 2)}`); }
       if (drawing.kind === 'spline' && drawing.pts.length) { const pv = drawing.pts.concat([drawing.cur]); const prev = pv.length > 2 ? G.splineLoop(pv, false) : []; ctx.beginPath(); if (prev.length) { const s0 = W2S(prev[0].a); ctx.moveTo(s0.x, s0.y); prev.forEach(sg => { const q = W2S(sg.b); ctx.lineTo(q.x, q.y); }); } else { pv.forEach((p, i) => { const q = W2S(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); }); } ctx.stroke(); pv.forEach(p => { const q = W2S(p); ctx.fillStyle = '#4da3ff'; ctx.fillRect(q.x - 2.5, q.y - 2.5, 5, 5); }); }
       if (drawing.kind === 'poly' || drawing.kind === 'pline') { ctx.beginPath(); drawing.pts.forEach((p, i) => { const s = W2S(p); i ? ctx.lineTo(s.x, s.y) : ctx.moveTo(s.x, s.y); }); const s = W2S(drawing.cur); ctx.lineTo(s.x, s.y); ctx.stroke(); if (drawing.pts.length) { const prev = drawing.pts[drawing.pts.length - 1]; dimLabel(drawing.cur, `${fmtIn(G.dist(prev, drawing.cur))}  ${fmtAng(prev, drawing.cur)}`); } }
+      /* A ring on the first point once the outline could close there, filled
+         in while the cursor is on it. Without it the operator was aiming at a
+         point they could not see, and only the finished shape said whether
+         they had hit it. */
+      if ((drawing.kind === 'poly' || drawing.kind === 'spline') && drawing.pts.length > 2) {
+        const f = W2S(drawing.pts[0]);
+        const hot = G.dist(drawing.cur, drawing.pts[0]) < (drawing.kind === 'spline' ? 6 : 4) / view.scale;
+        ctx.beginPath(); ctx.arc(f.x, f.y, 5 * dpr, 0, Math.PI * 2);
+        ctx.strokeStyle = '#41c77a'; ctx.lineWidth = 2; ctx.stroke();
+        if (hot) { ctx.fillStyle = '#41c77a'; ctx.fill(); }
+      }
       if (drawing.kind === 'arc') {
         const a = drawing.a, b = drawing.b, cur = drawing.cur;
         ctx.beginPath();
@@ -604,6 +655,20 @@
     drawEdgeSelection();
     // grips on a single selected shape
     drawGrips();
+    /* The chosen one of the nine points, so the X and Y in the panel can be
+       read off the drawing instead of worked out from a corner. */
+    const ap = selAnchor();
+    if (ap && !drawing) {
+      const q = W2S(ap), r = 4 * dpr;
+      ctx.strokeStyle = '#ffb84d'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(q.x - r, q.y - r, r * 2, r * 2);
+      ctx.beginPath();
+      ctx.moveTo(q.x - r * 2, q.y); ctx.lineTo(q.x - r, q.y);
+      ctx.moveTo(q.x + r, q.y); ctx.lineTo(q.x + r * 2, q.y);
+      ctx.moveTo(q.x, q.y - r * 2); ctx.lineTo(q.x, q.y - r);
+      ctx.moveTo(q.x, q.y + r); ctx.lineTo(q.x, q.y + r * 2);
+      ctx.stroke();
+    }
     // snap marker last, so it sits on top of everything
     // during a drag is precisely when confirmation matters, so keep it visible
     if (lastSnap && (!drag || drag.kind === 'grip' || drag.kind === 'move')) drawSnapMarker(lastSnap);
@@ -990,7 +1055,7 @@
       draw(); syncDyn(); return;
     }
     if (e.button === 1 || e.button === 2 || spaceDown) { drag = { kind: 'pan', sx: s.x, sy: s.y, ox: view.ox, oy: view.oy }; return; }
-    const ws = resolvePoint(w, { from: drawAnchor(), polar: e.altKey });
+    const ws = resolvePoint(w, { from: drawAnchor(), polar: e.altKey, extra: drawingSnapPts() });
     if (tool === 'measure') {
       if (!measure || measure.b) measure = { a: ws, b: null, cur: ws };
       else {
@@ -1065,7 +1130,13 @@
     } else if (tool === 'poly' || tool === 'pline' || tool === 'spline') {
       if (!drawing) drawing = { kind: tool, pts: [ws], cur: ws };
       else if (tool === 'spline') { if (G.dist(ws, drawing.pts[0]) < 6 / view.scale && drawing.pts.length > 2) { drawing.closeIt = true; finishSpline(); } else drawing.pts.push(ws); }
-      else { if (G.dist(ws, drawing.pts[0]) < 4 / view.scale && drawing.pts.length > 2 && tool === 'poly') finishPoly(); else drawing.pts.push(ws); }
+      else {
+        // snapped onto the first point, or clicked within a few pixels of it
+        // when object snap is off - either way the outline closes there
+        const onFirst = G.dist(ws, drawing.pts[0]) < 4 / view.scale;
+        if (onFirst && drawing.pts.length > 2 && tool === 'poly') finishPoly();
+        else drawing.pts.push(ws);
+      }
       draw();
     }
   });
@@ -1124,7 +1195,7 @@
   cv.addEventListener('mousemove', e => {
     const { s, w } = evPos(e); mouse = { ...mouse, x: s.x, y: s.y, wx: w.x, wy: w.y };
     const excl = drag && drag.kind === 'grip' ? new Set([drag.sh.id]) : undefined;
-    const ws = resolvePoint(w, { from: drawAnchor(), polar: e.altKey, exclude: excl });
+    const ws = resolvePoint(w, { from: drawAnchor(), polar: e.altKey, exclude: excl, extra: drawingSnapPts() });
     $('#stX').textContent = toU(ws.x).toFixed(isMM() ? 2 : 4); $('#stY').textContent = toU(ws.y).toFixed(isMM() ? 2 : 4);
     const tag = $('#cursorTag'); tag.style.display = 'block'; tag.style.left = (s.x / devicePixelRatio + 16) + 'px'; tag.style.top = (s.y / devicePixelRatio + 16) + 'px';
     tag.textContent = `${toU(ws.x).toFixed(coordDp())}, ${toU(ws.y).toFixed(coordDp())}` + (lastSnap && lastSnap.type !== 'grid' ? `  ${SNAP_LABEL[lastSnap.type]}` : '');
@@ -1344,6 +1415,14 @@
       if (e.key === '[' || e.key === ']') { rotateSel((e.key === ']' ? -1 : 1) * (e.shiftKey ? 1 : 15)); e.preventDefault(); return; }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g') { e.shiftKey ? ungroupSel() : groupSel(); e.preventDefault(); }
+    /* e.code, not e.key: with Num Lock off the numpad sends End/PageDown, and
+       with it on the top row sends the same digits. The pad's own 1 3 7 9 sit
+       where the corners are on the keyboard, which is the whole point. */
+    if ((e.ctrlKey || e.metaKey) && /^Numpad[1379]$/.test(e.code)) {
+      const n = e.code.slice(-1);
+      cornerSel(n === '1' || n === '7' ? 'left' : 'right', n === '1' || n === '3' ? 'bottom' : 'top');
+      e.preventDefault(); return;
+    }
     if (S.keys.mode === 'direct') {
       if (e.key.toLowerCase() === 'v') setTool('select'); if (e.key.toLowerCase() === 'r') setTool('rect'); if (e.key.toLowerCase() === 'c') setTool('circle'); if (e.key.toLowerCase() === 'p') setTool('poly'); if (e.key.toLowerCase() === 'l') setTool('pline');
       if (e.key.toLowerCase() === 'a') setTool('arc');
@@ -1367,13 +1446,60 @@
   function setTool(t) { clearDynTarget(); tool = t; $$('button.tool').forEach(b => b.classList.toggle('active', b.dataset.tool === t)); $('#stTool').textContent = t === 'select' ? '' : `Tool: ${t}`; updateHint(); syncDyn(); }
   $$('button.tool').forEach(b => b.addEventListener('click', () => { drawing = null; setTool(b.dataset.tool); draw(); }));
 
+  /* Rotating a selection turns the WHOLE selection about its centre, not each
+     part where it stands. Spinning them one by one turned a 24 x 18 cut grid
+     into a 42 x 42 cross: every row line pivoted about its own middle, so a
+     24 in line across the grid became 24 in tall, and the layout was gone.
+     The transform is exact. worldLoop is R(rot)*p + (x,y), so turning the
+     world by d about C gives rot+d and (x,y) -> R(d)*((x,y)-C)+C. The old
+     code re-centred on the new bounding box instead, which drifts: the bbox
+     of a rotated shape is not the rotated bbox. */
+  /* A drop is only a rectangle on the bed until someone gives it a size; an
+     unticked box, or a zero side, means there is none. Everything that asks
+     goes through here so a project saved before drops existed still opens. */
+  function dropRect() {
+    const d = job && job.drop;
+    if (!d || !d.on) return null;
+    const w = +d.w || 0, h = +d.h || 0;
+    if (!(w > 0) || !(h > 0)) return null;
+    const x = +d.x || 0, y = +d.y || 0;
+    return { x0: x, y0: y, x1: x + w, y1: y + h };
+  }
+  // the corner keys work to the drop when there is one, and to the bed otherwise
+  function activeArea() {
+    const dr = dropRect();
+    if (dr) return { ...dr, what: 'drop' };
+    return { x0: 0, y0: 0, x1: S.machine.bedW, y1: S.machine.bedH, what: 'bed' };
+  }
+  /* Ctrl and a numpad corner put the selection in that corner of the material -
+     the layout the operator reaches for most, and one that arrow-nudging to
+     0,0 never lands exactly. The whole selection moves as a block, so the
+     parts keep their spacing. */
+  function cornerSel(hx, vy) {
+    if (!sel.size) return toast('Select a part first');
+    const shs = job.shapes.filter(s => sel.has(s.id));
+    const bb = groupBBox(shs), ar = activeArea();
+    const dx = hx === 'left' ? ar.x0 - bb.x0 : ar.x1 - bb.x1;
+    const dy = vy === 'bottom' ? ar.y0 - bb.y0 : ar.y1 - bb.y1;
+    if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) return;
+    snapshot();
+    for (const sh of shs) { sh.x += dx; sh.y += dy; }
+    refresh();
+    const where = `${vy}-${hx}`;
+    LOG.action(`Moved ${shs.length} part(s) to the ${where} corner of the ${ar.what}`);
+    toast(`${where} corner of the ${ar.what}`);
+  }
+
   function rotateSel(deg) {
     if (!sel.size) return; snapshot();
-    for (const sh of job.shapes) if (sel.has(sh.id)) {
-      // rotate about the part's bounding-box centre so it stays in place
-      const bb = shapeBBox(sh); const c = { x: (bb.x0 + bb.x1) / 2, y: (bb.y0 + bb.y1) / 2 };
+    const shs = job.shapes.filter(s => sel.has(s.id));
+    const bb = groupBBox(shs);
+    const cx = (bb.x0 + bb.x1) / 2, cy = (bb.y0 + bb.y1) / 2;
+    const a = deg * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a);
+    for (const sh of shs) {
+      const dx = sh.x - cx, dy = sh.y - cy;
       sh.rot = ((sh.rot || 0) + deg) % 360; delete sh.startPt;
-      const nb = shapeBBox(sh); sh.x += c.x - (nb.x0 + nb.x1) / 2; sh.y += c.y - (nb.y0 + nb.y1) / 2;
+      sh.x = cx + dx * cs - dy * sn; sh.y = cy + dx * sn + dy * cs;
     }
     refresh();
   }
@@ -1482,7 +1608,16 @@
     let h = `<h3>${multi ? shs.length + ' parts' : esc(sh.kind)}</h3>`;
     if (!multi) h = edgePanel(sh) + h;
     if (!multi) h += `<div class="row"><label>Name</label><input type="text" data-k="name" value="${esc(sh.name)}" style="flex:1"></div>`;
-    h += num('x', 'X') + num('y', 'Y');
+    /* The nine-point picker, then X and Y OF that point. The whole selection
+       moves together, so twenty parts keep their spacing - typing X used to
+       set every selected part's own x and stacked them on top of each other. */
+    const abb = groupBBox(shs), ap = anchorPoint(abb);
+    h += `<div class="row"><label>Point</label><span class="anchorgrid">`
+      + [7, 8, 9, 4, 5, 6, 1, 2, 3].map(n =>
+        `<button class="anchor${n === anchorN() ? ' on' : ''}" data-anchor="${n}" title="${ANCHOR_NAME[n]}"></button>`).join('')
+      + `</span><span class="muted" style="font-size:11px">${ANCHOR_NAME[anchorN()]}</span></div>`;
+    h += `<div class="row"><label>X</label><input type="number" step="${uStep(0.125)}" data-k="x" value="${fmtIn(ap.x)}"> ${uLabel()}</div>`
+      + `<div class="row"><label>Y</label><input type="number" step="${uStep(0.125)}" data-k="y" value="${fmtIn(ap.y)}"> ${uLabel()}</div>`;
     /* Several parts of one kind: their own sizes, typed once for all of them -
        ten identical plates get a new width or corner radius in one go. A field
        the parts disagree on is left empty ("mixed") rather than showing the
@@ -1634,6 +1769,9 @@
     wireEdgePanel(el, sh);
     const et = $('#btnEditText');
     if (et && textOwner) et.onclick = () => openText({ ...textOwner.textSpec, x: (textOwner.textAt || textOwner).x, y: (textOwner.textAt || textOwner).y, group: textOwner.group });
+    el.querySelectorAll('[data-anchor]').forEach(b => b.onclick = () => {
+      setAnchor(+b.dataset.anchor); refreshProps(); draw();
+    });
     el.querySelectorAll('[data-k]').forEach(inp => {
       inp.addEventListener('change', () => {
         const k = inp.dataset.k;
@@ -1644,6 +1782,18 @@
           : inp.value;
         // a "mixed" field cleared again, or typed nonsense: change nothing
         if (inp.type === 'number' && !isFinite(v)) { refreshProps(); return; }
+        /* X and Y are the coordinates of the chosen point, not of a part's own
+           origin - which was the bottom-left of a rectangle but the centre of
+           a circle, so the same number meant two different places. */
+        if (k === 'x' || k === 'y') {
+          const q = anchorPoint(groupBBox(shs));
+          const dx = k === 'x' ? v - q.x : 0, dy = k === 'y' ? v - q.y : 0;
+          if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) { refreshProps(); return; }
+          snapshot();
+          for (const s2 of shs) { s2.x += dx; s2.y += dy; }
+          LOG.action(`${k.toUpperCase()} of the ${ANCHOR_NAME[anchorN()]} set to ${fmtIn(v)} ${uLabel()}`);
+          refresh(); return;
+        }
         snapshot();
         if (inp.tagName === 'SELECT' && k === 'toolId') v = parseInt(v, 10);
         // "job" means no override at all, so the key comes off the part
@@ -2747,6 +2897,36 @@
     return { lo, hi };
   }
   // the point a distance is measured from: a circle's true centre, else the bbox centre
+  /* ---------- the nine points ----------
+     Numbered the way they sit on a numpad, so the picker, the Ctrl+numpad
+     corner keys and the operator's hand all agree: 1 is the bottom-left
+     corner, 5 the centre, 9 the top-right, and the even numbers are the
+     middles of the four edges. X and Y in the properties panel are the
+     coordinates OF THE CHOSEN POINT - a part is placed by the corner or the
+     edge it has to line up with, which is how a drawing is dimensioned in the
+     first place. Choosing 4 and typing X sets where the left edge sits. */
+  const ANCHOR_NAME = {
+    1: 'bottom-left corner', 2: 'bottom edge', 3: 'bottom-right corner',
+    4: 'left edge', 5: 'centre', 6: 'right edge',
+    7: 'top-left corner', 8: 'top edge', 9: 'top-right corner',
+  };
+  const anchorN = () => { const n = S.ui && +S.ui.anchor; return ANCHOR_NAME[n] ? n : 1; };
+  function setAnchor(n) {
+    if (!ANCHOR_NAME[n]) return;
+    S.ui = S.ui || {}; S.ui.anchor = n; saveSettings();
+  }
+  function anchorPoint(bb, n = anchorN()) {
+    const col = (n - 1) % 3, row = Math.floor((n - 1) / 3);   // row 0 = bottom
+    return { x: bb.x0 + col * (bb.w / 2), y: bb.y0 + row * (bb.h / 2) };
+  }
+  // where the chosen point of the current selection is, or null when nothing is selected
+  function selAnchor() {
+    if (!sel.size) return null;
+    const shs = job.shapes.filter(s => sel.has(s.id));
+    if (!shs.length) return null;
+    return anchorPoint(groupBBox(shs));
+  }
+
   function refPoint(sh) {
     if (sh.kind === 'circle' || sh.kind === 'ellipse') return { x: sh.x, y: sh.y };
     const b = shapeBBox(sh);
@@ -3763,11 +3943,20 @@
     const arranged = RG.arrange(all, tol);
     const faces = RG.faces(arranged, tol);
     const anyOpen = shs.some(x => x.open);
+    const anyClosed = shs.some(x => !x.open);
     /* An open path is a cut line: it divides material, so the biggest piece is
        the part. Closed parts are material: they weld together. */
     let outline = null;
     if (faces.length === 1) outline = faces[0].segs;
-    else if (faces.length > 1) outline = anyOpen ? faces[0].segs : (RG.unionFaces(faces, tol) || faces[0].segs);
+    else if (faces.length > 1) {
+      /* Nothing closed in the selection means none of it is material, so there
+         is no piece to pick. A cut grid's lines fence off cells, and taking
+         the biggest face threw away a 24 x 18 grid of 23 lines and left one
+         6 x 6 cell. With no material the lines simply chain, below. */
+      outline = !anyClosed ? null
+        : anyOpen ? faces[0].segs
+        : (RG.unionFaces(faces, tol) || faces[0].segs);
+    }
     if (outline) {
       /* A segment that encloses nothing at all - a tie line landing partway
          along a side, a tail hanging off a square - is a spur, and merge's
@@ -3819,10 +4008,13 @@
       job.shapes.push(ns); sel.add(ns.id);
     }
     clearEdge();
-    LOG.action('Merged ' + shs.length + ' parts into ' + runs.length + ' path(s) - nothing encloses an area');
+    LOG.action('Merged ' + shs.length + ' parts into ' + runs.length + ' path(s) - no material to divide');
+    /* A grid's lines DO all meet - at crossings, where four ends share a point
+       and no single line can take them all. Saying "these do not meet" there
+       was simply wrong, so the count is reported without the diagnosis. */
     toast(runs.length === 1
       ? 'Merged into one open path - the ends do not meet, so it cuts on the line'
-      : 'These do not all meet - left as ' + runs.length + ' separate paths');
+      : 'Merged into ' + runs.length + ' paths - cut lines only, so they cannot be drawn as one line');
     refresh();
   }
 
@@ -5492,6 +5684,7 @@
     if (!tb) return;
     $('#keyMode').value = S.keys.mode === 'direct' ? 'direct' : 'command';
     $('#keyAuto').checked = S.keys.auto !== false;
+    $('#keyPause').value = cmdPause();
     const map = aliasMap();
     const byId = {};
     for (const [alias, id] of Object.entries(map)) { (byId[id] = byId[id] || []).push(alias); }
@@ -5549,7 +5742,13 @@
     S.keys.auto = $('#keyAuto').checked; stopCmdTimer(); saveSettings();
     LOG.action('Typed shortcuts ' + (S.keys.auto ? 'run without Enter' : 'wait for Enter'));
   });
-  $('#keyReset').onclick = () => { S.keys.aliases = null; saveSettings(); renderKeys(); toast('Shortcuts back to the AutoCAD set'); };
+  $('#keyPause').addEventListener('change', () => {
+    // a pause of nothing runs C before CHA can be typed at all; 60 ms is the floor
+    const v = Math.min(2000, Math.max(60, parseInt($('#keyPause').value, 10) || 250));
+    S.keys.pauseMs = v; $('#keyPause').value = v; stopCmdTimer(); saveSettings();
+    LOG.action('Typed shortcuts wait ' + v + ' ms');
+  });
+  $('#keyReset').onclick = () => { S.keys.aliases = null; S.keys.pauseMs = 250; saveSettings(); renderKeys(); toast('Shortcuts back to the AutoCAD set'); };
   $('#toolAdd').onclick = () => { const id = Math.max(0, ...S.tools.map(t => t.id)) + 1; S.tools.push({ id, slot: id, name: 'New tool', type: 'endmill', dia: 0.25, rpm: 18000, feed: 120, plunge: 20, passDepth: 0.125 }); saveSettings(); renderSettings(); };
   $('#matAdd').onclick = () => { S.materials.push({ name: 'New material', thickness: 0.25 }); saveSettings(); renderSettings(); syncMaterialUI(); };
   $('#setExport').onclick = () => download('cncstudio-settings.json', JSON.stringify(S, null, 1), 'application/json');
@@ -5586,7 +5785,50 @@
   function syncMaterialUI() {
     const sel = $('#selMaterial'); sel.innerHTML = S.materials.map((m, i) => `<option value="${i}" ${m.name === job.material.name ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
     $('#inThick').value = fmtIn(job.material.thickness); $('#inCutThrough').value = fmtIn(job.cutThrough || 0);
+    syncDropUI();
   }
+  function syncDropUI() {
+    if (!job.drop) job.drop = { on: false, x: 0, y: 0, w: 24, h: 24 };
+    const d = job.drop;
+    $('#chkDrop').checked = !!d.on;
+    const shown = (v) => (+v ? fmtIn(+v) : '');
+    $('#inDropW').value = shown(d.w); $('#inDropH').value = shown(d.h);
+    $('#inDropX').value = fmtIn(+d.x || 0); $('#inDropY').value = fmtIn(+d.y || 0);
+    const dr = dropRect();
+    $('#dropInfo').textContent = !d.on ? (d.w || d.h ? 'off - Clear removes it' : 'off - the corner keys work to the bed')
+      : dr ? `${fmtIn(dr.x0)}, ${fmtIn(dr.y0)} to ${fmtIn(dr.x1)}, ${fmtIn(dr.y1)} ${uLabel()}`
+      : 'give it a width and a height';
+  }
+  const dropField = (id, set) => $(id).addEventListener('change', e => {
+    if (!job.drop) job.drop = { on: false, x: 0, y: 0, w: 24, h: 24 };
+    set(e.target); syncDropUI(); draw();
+  });
+  dropField('#chkDrop', el => { job.drop.on = el.checked; LOG.action('Drop ' + (el.checked ? 'shown' : 'off')); });
+  dropField('#inDropW', el => job.drop.w = uParse(el.value) || 0);
+  dropField('#inDropH', el => job.drop.h = uParse(el.value) || 0);
+  dropField('#inDropX', el => job.drop.x = uParse(el.value) || 0);
+  dropField('#inDropY', el => job.drop.y = uParse(el.value) || 0);
+  /* The drop is not a part: it cannot be clicked on the drawing and Delete
+     does not reach it, so without this there was no way to get rid of one -
+     only to untick it and leave the numbers sitting there. */
+  $('#btnDropClear').onclick = () => {
+    const had = !!dropRect();
+    job.drop = { on: false, x: 0, y: 0, w: 0, h: 0 };
+    if (had) LOG.action('Drop removed');
+    syncDropUI(); draw();
+    toast(had ? 'Drop removed' : 'There was no drop');
+  };
+  /* Measuring a drop with a tape and typing it is the normal way in, but when
+     it has already been drawn - traced, or left over from the last job - the
+     selection's own box is the drop, to the thousandth. */
+  $('#btnDropFit').onclick = () => {
+    if (!sel.size) return toast('Select the part that marks out the drop');
+    const bb = groupBBox(job.shapes.filter(s => sel.has(s.id)));
+    if (!(bb.w > 0) || !(bb.h > 0)) return toast('That selection has no size');
+    job.drop = { on: true, x: bb.x0, y: bb.y0, w: bb.w, h: bb.h };
+    LOG.action(`Drop set from the selection: ${fmtIn(bb.w)} x ${fmtIn(bb.h)} ${uLabel()} at ${fmtIn(bb.x0)}, ${fmtIn(bb.y0)}`);
+    syncDropUI(); draw();
+  };
   $('#selMaterial').addEventListener('change', e => { const m = S.materials[parseInt(e.target.value, 10)]; job.material = { name: m.name, thickness: m.thickness }; $('#inThick').value = fmtIn(m.thickness); updateStats(); });
   $('#inThick').addEventListener('change', e => { job.material.thickness = uParse(e.target.value); updateStats(); });
   $('#inCutThrough').addEventListener('change', e => { job.cutThrough = uParse(e.target.value) || 0; updateStats(); });
@@ -5728,5 +5970,5 @@ Holes are positioned relative to the part's bottom-left corner. "outside" = cut 
   updateHint();
   syncMaterialUI(); syncSnapUI(); resize(); refresh(); renderLog();
   LOG.info(`CNC Studio ready — bed ${S.machine.bedW}×${S.machine.bedH} in, ${S.tools.length} tools`);
-  window.CNC = { get job() { return job; }, copySel, pasteClip, dimAt, selDimIndex: () => selDim, deleteSel, syncDims, view, S, G, PO, NE, RG, SNAP, LOG, BOOL, ICONS, FONT, worldLoop, boundaryAt, explodeRegions, doBoolean, toU, fromU, uLabel, syncUnitsUI, runCommand, COMMANDS, DEFAULT_ALIASES, aliasMap, parseCoord, placePoint, importDXF, importSVG, importPicture, openPicture, tracePicture, picData, refresh, W2S, S2W, resolvePoint, snapTol, makeEditable, edgeIndexAt, deleteSelectedEdge, setSelEdge: (id,i) => { sel.clear(); sel.add(id); selEdges = [{ id, i }]; refresh(); }, getSelEdges: () => selEdges.slice(), doMarquee, mergeSelected, newDoc, switchDoc, closeDoc, docs, activeDocIndex: () => activeDoc, gcodeFor, nestAll, nestUnits, unitBBox, holeParents, dynTargetInfo: () => dynTarget, hitSizeLabel, applySize, sizeHitsInfo: () => sizeHits, buildPdf, openPdf, dynMode, commitDyn2: commitDyn, drawSizeLabels, selectShape: (id) => { sel.clear(); sel.add(id); clearEdge(); refresh(); }, selectShapes: (ids) => { sel.clear(); ids.forEach(i => sel.add(i)); clearEdge(); refresh(); }, axisLock, askText, askConfirm, buildFromOffsets, openOffsetTrace, autoSplitAround, hoverEdgeInfo: () => hoverEdge, splitAtIntersections, segTouchesBox, splitAtTouches, orderSegs, lastSnapInfo: () => lastSnap, healEndsOf, healSelection, replaceWithLoop, eraseEdgeAt, crossingsOf, gripsOf, buildText, commitPoint, commitDyn, extentAlong, refPoint, centresOf, groupSel, ungroupSel, holeShapes, expandShapes, loadedFonts, sagitta, arcThrough, sagittaToArcR, arcRFromGeometry, scaleShape, groupBBox, tabsOf, autoDims, clearAutoDims };
+  window.CNC = { get job() { return job; }, copySel, pasteClip, dimAt, selDimIndex: () => selDim, deleteSel, syncDims, view, S, G, PO, NE, RG, SNAP, LOG, BOOL, ICONS, FONT, worldLoop, boundaryAt, explodeRegions, doBoolean, toU, fromU, uLabel, syncUnitsUI, runCommand, COMMANDS, DEFAULT_ALIASES, aliasMap, parseCoord, placePoint, importDXF, importSVG, importPicture, openPicture, tracePicture, picData, refresh, W2S, S2W, resolvePoint, snapTol, makeEditable, edgeIndexAt, deleteSelectedEdge, setSelEdge: (id,i) => { sel.clear(); sel.add(id); selEdges = [{ id, i }]; refresh(); }, getSelEdges: () => selEdges.slice(), doMarquee, mergeSelected, newDoc, switchDoc, closeDoc, docs, activeDocIndex: () => activeDoc, gcodeFor, nestAll, nestUnits, unitBBox, holeParents, dynTargetInfo: () => dynTarget, hitSizeLabel, applySize, sizeHitsInfo: () => sizeHits, buildPdf, openPdf, dynMode, commitDyn2: commitDyn, drawSizeLabels, selectShape: (id) => { sel.clear(); sel.add(id); clearEdge(); refresh(); }, selectShapes: (ids) => { sel.clear(); ids.forEach(i => sel.add(i)); clearEdge(); refresh(); }, axisLock, askText, askConfirm, buildFromOffsets, openOffsetTrace, autoSplitAround, hoverEdgeInfo: () => hoverEdge, splitAtIntersections, segTouchesBox, splitAtTouches, orderSegs, lastSnapInfo: () => lastSnap, healEndsOf, healSelection, replaceWithLoop, eraseEdgeAt, crossingsOf, gripsOf, buildText, commitPoint, commitDyn, extentAlong, refPoint, centresOf, groupSel, ungroupSel, holeShapes, expandShapes, loadedFonts, sagitta, arcThrough, sagittaToArcR, arcRFromGeometry, scaleShape, groupBBox, tabsOf, autoDims, clearAutoDims, dropRect, activeArea, cornerSel, rotateSel, anchorPoint, selAnchor, setAnchor, anchorN, ANCHOR_NAME, drawingSnapPts };
 })();

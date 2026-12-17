@@ -36,7 +36,8 @@ app.whenReady().then(async () => {
     console.log('boot');
     ok(await run('!!window.CNC'), 'app initialised and exposed window.CNC');
     ok(await run('!!window.CNC.SNAP && !!window.CNC.LOG'), 'snap + log modules reached the bundle');
-    ok((await run('document.querySelector("button.tool[data-tool=rect]").textContent')) === 'Rectangle (REC)', 'toolbar buttons are named, with the shortcut in brackets');
+    // R was added as an alias and the button advertises the shortest one it has
+    ok((await run('document.querySelector("button.tool[data-tool=rect]").textContent')) === 'Rectangle (R)', 'toolbar buttons are named, with the shortcut in brackets');
     ok((await run('document.querySelectorAll("header .rib.active").length')) === 1, 'one group of buttons on show at a time');
     ok(await run('!!document.querySelector("#logBody")'), 'activity log panel exists');
 
@@ -2110,6 +2111,236 @@ app.whenReady().then(async () => {
         'mixed spans 2x6, 4 by 3x5 make a 16 x 15 grid at 1,2', JSON.stringify(r.bb));
       ok(typeof r.g === 'number' && r.g > 100, 'TAP generates for the grid', String(r.g));
       ok(r.refused, 'a span that is not a size draws nothing');
+    }
+
+    /* A cut grid is the hardest thing in the app to move about: 23 separate
+       open lines that only mean something together. Both of these turned it
+       into something else - rotate into a 42 x 42 cross, merge into one 6 x 6
+       cell - and both looked like a grid bug when they were not. */
+    console.log('a cut grid survives rotate and merge');
+    {
+      const r = JSON.parse(await run(`(() => {
+        const J = CNC.job;
+        const build = () => {
+          J.shapes.length = 0; J.nextId = 1;
+          document.querySelector('#btnGrid').click();
+          const q = (id) => document.querySelector(id);
+          q('#gdC').value = '4x6'; q('#gdR').value = '3x6'; q('#gdX').value = '0'; q('#gdY').value = '0';
+          q('#gdOk').click();
+          document.querySelectorAll('.overlay').forEach(o => o.remove());
+        };
+        // every grid line is straight, so plain chord length is the cut length
+        const cutLen = () => CNC.job.shapes.reduce((t, sh) =>
+          t + CNC.worldLoop(sh).reduce((u, sg) => u + CNC.G.dist(sg.a, sg.b), 0), 0);
+        const box = () => { const b = CNC.groupBBox(CNC.job.shapes); return [b.w, b.h]; };
+
+        build();
+        const made = J.shapes.length, len0 = cutLen(), box0 = box();
+        CNC.selectShapes(J.shapes.map(s => s.id));
+        CNC.rotateSel(90);
+        const rotBox = box(), rotLen = cutLen(), rotN = J.shapes.length;
+        CNC.rotateSel(90); CNC.rotateSel(90); CNC.rotateSel(90);
+        const roundTrip = box();
+
+        build();
+        CNC.selectShapes(J.shapes.map(s => s.id));
+        CNC.mergeSelected(0.001);
+        const mergedBox = box(), mergedLen = cutLen();
+        const mergedOpen = J.shapes.every(s => s.open);
+        const mergedOps = [...new Set(J.shapes.map(s => s.op))];
+        return JSON.stringify({ made, len0, box0, rotBox, rotLen, rotN, roundTrip,
+          mergedBox, mergedLen, mergedOpen, mergedOps, mergedN: J.shapes.length });
+      })()`));
+      const near = (a, b) => Math.abs(a - b) < 1e-6;
+      ok(r.made === 9, 'the test grid is 24 x 18: 4 row lines + 5 column lines', JSON.stringify([r.made, r.box0]));
+      ok(near(r.rotBox[0], 18) && near(r.rotBox[1], 24),
+        'rotated 90 the grid is 18 x 24, not a 42 x 42 cross', JSON.stringify(r.rotBox));
+      ok(near(r.rotLen, r.len0) && r.rotN === r.made, 'rotating moves every line and loses none',
+        r.rotLen + ' vs ' + r.len0);
+      ok(near(r.roundTrip[0], 24) && near(r.roundTrip[1], 18),
+        'four quarter turns come back to 24 x 18 exactly', JSON.stringify(r.roundTrip));
+      ok(near(r.mergedBox[0], 24) && near(r.mergedBox[1], 18),
+        'merged, the grid is still 24 x 18 - not one 6 x 6 cell', JSON.stringify(r.mergedBox));
+      ok(near(r.mergedLen, r.len0), 'and every inch of cut line is still there',
+        r.mergedLen + ' vs ' + r.len0);
+      ok(r.mergedOpen && r.mergedOps.length === 1 && r.mergedOps[0] === 'on',
+        'merged grid lines still cut on the line, with no offset', JSON.stringify(r.mergedOps));
+    }
+
+    /* The drop, and the corner keys that work to it. The drop changes no
+       program - it is where the material is, nothing more - so the only things
+       to check are that it reads back and that the corners obey it. */
+    console.log('drop and the corner keys');
+    {
+      const r = JSON.parse(await run(`(() => {
+        const J = CNC.job;
+        J.shapes.length = 0; J.nextId = 1; J.drop = { on: false, x: 0, y: 0, w: 24, h: 24 };
+        const sq = CNC.G.rectLoop(5, 7, 3, 2, 0);
+        J.shapes.push({ id: J.nextId++, kind: 'rect', name: 'plate', x: 5, y: 7, w: 3, h: 2,
+          op: 'outside', toolId: CNC.S.tools[0].id, loop: sq });
+        CNC.selectShapes([J.shapes[0].id]);
+        const box = () => { const b = CNC.groupBBox(J.shapes); return [b.x0, b.y0, b.x1, b.y1]; };
+        const offNull = CNC.dropRect() === null;
+        const bedArea = CNC.activeArea().what;
+
+        CNC.cornerSel('left', 'bottom');
+        const bedBL = box();
+        CNC.cornerSel('right', 'top');
+        const bedTR = box();
+
+        // a size with the box unticked is still no drop
+        J.drop = { on: false, x: 12, y: 10, w: 30, h: 20 };
+        const uncheckedNull = CNC.dropRect() === null;
+        J.drop.on = true;
+        const dropArea = CNC.activeArea().what;
+        CNC.cornerSel('left', 'bottom');
+        const dropBL = box();
+        CNC.cornerSel('right', 'top');
+        const dropTR = box();
+        // a drop with no height is not a drop
+        J.drop = { on: true, x: 0, y: 0, w: 30, h: 0 };
+        const zeroNull = CNC.dropRect() === null;
+        /* Clear wipes it: unticking only hid it and left the numbers, and the
+           drop is a setting, so Delete on the drawing cannot reach it. */
+        J.drop = { on: true, x: 5, y: 6, w: 30, h: 20 };
+        document.querySelector('#btnDropClear').click();
+        const cleared = CNC.dropRect() === null && !J.drop.on && !J.drop.w && !J.drop.h
+          && document.querySelector('#inDropW').value === '';
+        // and a project saved before drops existed must still open
+        delete J.drop;
+        const legacy = CNC.dropRect() === null && CNC.activeArea().what === 'bed';
+        J.drop = { on: false, x: 0, y: 0, w: 24, h: 24 };
+        return JSON.stringify({ offNull, bedArea, bedBL, bedTR, uncheckedNull, dropArea,
+          dropBL, dropTR, zeroNull, cleared, legacy, bed: [CNC.S.machine.bedW, CNC.S.machine.bedH],
+          pause: CNC.S.keys.pauseMs, rAlias: CNC.aliasMap().R });
+      })()`));
+      const near = (a, b) => Math.abs(a - b) < 1e-6;
+      ok(r.offNull && r.uncheckedNull && r.zeroNull && r.legacy,
+        'no drop until it is ticked and given two sides - and an old project still opens');
+      ok(r.cleared, 'Clear removes the drop and empties its fields');
+      ok(r.bedArea === 'bed' && r.dropArea === 'drop', 'the corner keys follow the drop when there is one');
+      ok(near(r.bedBL[0], 0) && near(r.bedBL[1], 0), 'Ctrl+1 with no drop puts the part at 0,0', JSON.stringify(r.bedBL));
+      ok(near(r.bedTR[2], r.bed[0]) && near(r.bedTR[3], r.bed[1]),
+        'Ctrl+9 puts its far corner on the far corner of the bed', JSON.stringify(r.bedTR));
+      ok(near(r.dropBL[0], 12) && near(r.dropBL[1], 10) && near(r.dropBL[2], 15) && near(r.dropBL[3], 12),
+        'with a drop at 12,10 Ctrl+1 lands there, part size unchanged', JSON.stringify(r.dropBL));
+      ok(near(r.dropTR[2], 42) && near(r.dropTR[3], 30), 'and Ctrl+9 lands on the far corner of the drop', JSON.stringify(r.dropTR));
+      ok(r.pause === 250, 'a typed shortcut waits 250 ms, not 600', String(r.pause));
+      ok(r.rAlias === 'rect', 'R draws a rectangle');
+    }
+
+    /* Closing a polygon used to mean clicking within 4 device pixels of the
+       first point - and zoomed in, which is when anyone draws carefully, that
+       is a smaller target than the snap radius. Missing it added another point
+       instead, and nothing on screen said which had happened. */
+    console.log('a polygon closes on its first point');
+    {
+      const r = JSON.parse(await run(`(() => {
+        const J = CNC.job; J.shapes.length = 0; J.dims = []; J.nextId = 1;
+        /* An earlier block pressed Space and never let go - the app takes that
+           as "pan while held", so every mousedown became a pan and nothing was
+           drawn. A real hand always releases the key; the test has to. */
+        window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+        // zoomed in: 4 px is 0.02 in, well inside the 0.125 in snap radius
+        CNC.view.scale = 200; CNC.view.ox = 0; CNC.view.oy = 0;
+        const cv = document.querySelector('#cv'), rc = cv.getBoundingClientRect();
+        const at = (wx, wy, type) => { const sp = CNC.W2S({ x: wx, y: wy });
+          const ev = new MouseEvent(type, { clientX: rc.left + sp.x / devicePixelRatio,
+            clientY: rc.top + sp.y / devicePixelRatio, bubbles: true, button: 0 });
+          cv.dispatchEvent(ev); if (type === 'mouseup') window.dispatchEvent(ev); };
+        const square = [[1, 1], [2, 1], [2, 2], [1, 2]];
+        const drawTo = (lastX, lastY) => {
+          document.querySelector('button.tool[data-tool="poly"]').click();
+          for (const [x, y] of square) { at(x, y, 'mousemove'); at(x, y, 'mousedown'); }
+          at(lastX, lastY, 'mousemove');
+          const seen = CNC.drawingSnapPts();
+          at(lastX, lastY, 'mousedown');
+          return seen;
+        };
+        // 0.08 in short of the first point: a clear miss by the old pixel test
+        const seen = drawTo(1.08, 1);
+        const made = J.shapes.filter(x => x.kind === 'poly' || x.kind === 'path');
+        const shape = made[0] || null;
+        const pts = shape && shape.pts ? shape.pts.length : (shape ? CNC.worldLoop(shape).length : 0);
+        const bb = shape ? CNC.groupBBox([shape]) : null;
+
+        // with object snap off the first point is not magnetic and the miss stands
+        J.shapes.length = 0; J.nextId = 1;
+        const was = CNC.S.snap.on; CNC.S.snap.on = false;
+        drawTo(1.08, 1);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        const offN = J.shapes.length;
+        CNC.S.snap.on = was;
+        J.shapes.length = 0; J.nextId = 1;
+        document.querySelector('button.tool[data-tool="select"]').click();
+        return JSON.stringify({ n: made.length, open: shape ? !!shape.open : null, pts,
+          bb: bb ? [bb.x0, bb.y0, bb.w, bb.h] : null, seen: seen.length,
+          seenAt: seen[0] ? [seen[0].x, seen[0].y, seen[0].type] : null, offN });
+      })()`));
+      const near = (a, b) => Math.abs(a - b) < 1e-6;
+      ok(r.seen === 1 && r.seenAt && near(r.seenAt[0], 1) && near(r.seenAt[1], 1) && r.seenAt[2] === 'endpoint',
+        'the first point of the polygon being drawn is offered as an endpoint snap', JSON.stringify(r.seenAt));
+      ok(r.n === 1 && r.open === false, 'a click 0.08 in from the start closes it instead of adding a point', JSON.stringify(r));
+      ok(r.pts === 4, 'and it closes on four points, not five', String(r.pts));
+      ok(r.bb && near(r.bb[2], 1) && near(r.bb[3], 1), 'the square is 1 x 1 - the last point landed exactly on the first', JSON.stringify(r.bb));
+      ok(r.offN === 0, 'with object snap off the start point is not magnetic', String(r.offN));
+    }
+
+    /* The nine points. X and Y are the coordinates of the chosen one, so a
+       part is placed by the edge or corner it has to line up with. */
+    console.log('the nine points');
+    {
+      const r = JSON.parse(await run(`(() => {
+        const J = CNC.job; J.shapes.length = 0; J.nextId = 1;
+        const bb = { x0: 10, y0: 20, x1: 14, y1: 26, w: 4, h: 6 };
+        const nine = {};
+        for (let n = 1; n <= 9; n++) { const p = CNC.anchorPoint(bb, n); nine[n] = [p.x, p.y]; }
+        const mk = (name, x, y, w, h) => { const sh = { id: J.nextId++, kind: 'rect', name, x, y, w, h,
+          op: 'outside', toolId: CNC.S.tools[0].id, loop: CNC.G.rectLoop(x, y, w, h, 0) };
+          J.shapes.push(sh); return sh; };
+        const a = mk('a', 5, 5, 2, 2), b = mk('b', 9, 5, 2, 2);
+        CNC.selectShapes([a.id, b.id]);
+
+        const setXY = (k, v) => { const inp = document.querySelector('#props [data-k="' + k + '"]');
+          inp.value = String(v); inp.dispatchEvent(new Event('change', { bubbles: true })); };
+        const shownXY = () => [document.querySelector('#props [data-k=x]').value,
+          document.querySelector('#props [data-k=y]').value];
+
+        CNC.setAnchor(1); CNC.refresh();
+        const blShown = shownXY();
+        setXY('x', 0); setXY('y', 0);
+        const blBox = (() => { const g = CNC.groupBBox(J.shapes); return [g.x0, g.y0, g.x1, g.y1]; })();
+        const gapKept = Math.abs((J.shapes[1].x - J.shapes[0].x) - 4) < 1e-9;
+
+        // the right edge, not the left: the same number means a different place
+        CNC.setAnchor(6); CNC.refresh();
+        setXY('x', 20);
+        const rightBox = (() => { const g = CNC.groupBBox(J.shapes); return [g.x0, g.x1]; })();
+
+        CNC.setAnchor(5); CNC.refresh();
+        setXY('x', 0); setXY('y', 0);
+        const centreBox = (() => { const g = CNC.groupBBox(J.shapes); return [g.x0, g.y0, g.x1, g.y1]; })();
+
+        const buttons = document.querySelectorAll('#props [data-anchor]').length;
+        const onBtn = document.querySelector('#props [data-anchor].on');
+        CNC.setAnchor(1);
+        J.shapes.length = 0; J.nextId = 1; CNC.refresh();
+        return JSON.stringify({ nine, blShown, blBox, gapKept, rightBox, centreBox, buttons,
+          onN: onBtn ? +onBtn.dataset.anchor : null, saved: CNC.S.ui.anchor });
+      })()`));
+      const near = (a, b) => Math.abs(a - b) < 1e-6;
+      const eq = (n, x, y) => near(r.nine[n][0], x) && near(r.nine[n][1], y);
+      ok(eq(1, 10, 20) && eq(3, 14, 20) && eq(7, 10, 26) && eq(9, 14, 26),
+        'the four corners are 1 3 7 9, numbered like the numpad', JSON.stringify(r.nine));
+      ok(eq(2, 12, 20) && eq(4, 10, 23) && eq(6, 14, 23) && eq(8, 12, 26) && eq(5, 12, 23),
+        'the even numbers are the four edges and 5 is the centre', JSON.stringify(r.nine));
+      ok(r.blShown[0] === '5' && r.blShown[1] === '5', 'X and Y read the chosen point back', JSON.stringify(r.blShown));
+      ok(near(r.blBox[0], 0) && near(r.blBox[1], 0), 'point 1 at 0,0 puts the bottom-left on the origin', JSON.stringify(r.blBox));
+      ok(r.gapKept, 'and both parts moved together - the gap between them is unchanged');
+      ok(near(r.rightBox[1], 20), 'point 6 at X 20 puts the RIGHT edge on 20', JSON.stringify(r.rightBox));
+      ok(near(r.centreBox[0], -3) && near(r.centreBox[2], 3), 'point 5 at 0,0 centres the selection on the origin', JSON.stringify(r.centreBox));
+      ok(r.buttons === 9 && r.onN === 5, 'nine buttons, with the chosen one lit');
+      ok(r.saved === 1, 'the choice is remembered in the settings', String(r.saved));
     }
 
     console.log('auto dimensions');

@@ -5,6 +5,83 @@ Each entry names the commit so anything here can be found in `git log`.
 
 ---
 
+## Moving a cut grid about, and a drop on the bed  (1e7312e)
+
+### Added, same round
+- **A polygon snaps shut on its first point.** Closing meant clicking within 4
+  device pixels of it - and zoomed in, which is when anyone draws carefully,
+  that is a smaller target than the snap radius itself. Miss and you got
+  another point, with nothing on screen saying which had happened. The first
+  point is now fed to the snapper as an endpoint, so the cursor grabs it from
+  the usual distance and the close test matches exactly; a green ring marks it
+  once the outline could close, filled in while the cursor is on it. Only the
+  FIRST point is offered - the previous one would pull a new point back onto
+  the last and lay down a zero-length side. With object snap off, the old pixel
+  test still stands.
+- **The nine points.** A 3x3 picker in the properties panel, numbered the way
+  they sit on a numpad to match the Ctrl+numpad corner keys: 1 is the
+  bottom-left corner, 5 the centre, 9 the top-right, the even numbers the
+  middles of the four edges. X and Y are the coordinates OF the chosen point,
+  so a part is placed by the corner or edge it has to line up with - pick 6,
+  type X, and the right edge goes there. The choice is remembered. A small
+  amber crosshair on the drawing shows which point is being read.
+  - X and Y also now move the **whole selection** together. They used to set
+    every selected part's own `x`, which stacked twenty parts on top of each
+    other, and "x" meant the bottom-left of a rectangle but the centre of a
+    circle - the same number, two different places.
+
+
+### Fixed
+- **Rotate turned each part on its own axis, not the selection.** Select a
+  24 x 18 cut grid, hit 90 degrees, and it came out a 42 x 42 cross of lines:
+  every row line pivoted about its own middle, so a 24 in line lying across the
+  grid became 24 in tall. `rotateSel` now turns the whole selection about the
+  selection's centre, and does it with the exact transform - `worldLoop` is
+  `R(rot)*p + (x,y)`, so turning by d about C gives `rot+d` and
+  `(x,y) -> R(d)*((x,y)-C)+C`. The old code re-centred each part on its new
+  bounding box, which drifts: the bbox of a rotated shape is not the rotated
+  bbox. One part on its own still spins where it stands.
+- **Merge kept one cell of a cut grid and threw the rest away.** 23 lines in,
+  one 6 x 6 square out. Merge divides material with cut lines and keeps the
+  biggest piece - but a grid is *all* cut lines, so there is no material to
+  divide and no piece to pick. When nothing in the selection is closed, the
+  lines now chain instead; every inch of cut line survives and the grid stays
+  24 x 18. The old "these do not all meet" message went with it: a grid's lines
+  do meet, at crossings where four ends share a point and no single line can
+  take them all.
+- **`keys` was never deep-merged from saved settings**, so a new key setting
+  read back `undefined` for anyone who had used the app before. Merged like
+  `machine`, `tabs` and `laser` already were. Found by the new test, not by
+  reading the code.
+
+### Changed
+- **A typed shortcut waits 250 ms, not 600.** R for a rectangle felt like the
+  app had missed the key. 250 still finishes RO or REC at speed, and
+  Settings > Keyboard tunes it per operator (floor 60 ms - any lower and C runs
+  before CHA can be typed at all).
+- `R` and `RECT` are aliases for Rectangle. The toolbar button advertises the
+  shortest alias it has, so it now reads **Rectangle (R)**.
+
+### Added
+- **The drop.** The left panel takes the size and position of the offcut
+  actually clamped to the bed, drawn in amber over the bed grid, with a Fit
+  button that takes it from the selection. It changes no program: the machine
+  still works in bed coordinates. It is there because parts laid out on an
+  empty bed and then cut on a drop is how a sheet gets ruined.
+- **Ctrl + numpad 1 3 7 9 puts the selection in that corner** of the drop, or
+  of the bed when there is no drop - the pad's own corners, where the corners
+  are. The whole selection moves as a block, so the parts keep their spacing.
+  Read from `e.code`, because with Num Lock off the pad sends End and PageDown.
+
+### Tested
+- 16 suites green, and 16 new headless assertions: the grid's size and total
+  cut length across a quarter turn, four quarter turns back to where it
+  started, the same across a merge, the corner keys against both the bed and a
+  drop, a drop refused until it is ticked and given two sides, and a project
+  saved before drops existed still opening.
+
+---
+
 ## Holding bridges are a square step  (c7c7ba3)
 
 ### Fixed

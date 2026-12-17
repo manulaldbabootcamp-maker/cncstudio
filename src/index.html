@@ -112,6 +112,11 @@
   .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
   .muted { color:var(--muted); }
   .kbd { font: 11px ui-monospace, monospace; background:var(--panel2); padding:1px 5px; border-radius:3px; border:1px solid var(--border); }
+  /* the nine points, laid out the way they sit on a numpad */
+  .anchorgrid { display:grid; grid-template-columns: repeat(3, 14px); grid-gap:2px; }
+  .anchorgrid button.anchor { width:14px; height:14px; min-width:0; padding:0; border-radius:2px; background:var(--panel2); border:1px solid var(--border); }
+  .anchorgrid button.anchor:hover { border-color:var(--accent); }
+  .anchorgrid button.anchor.on { background:var(--accent); border-color:var(--accent); }
   #simWrap { display:grid; grid-template-rows: auto 1fr; height:100%; }
   #simCanvas { width:100%; height:100%; background:#15171b; }
   .toast { position:absolute; left:50%; bottom:40px; transform:translateX(-50%); background:var(--panel2); border:1px solid var(--border); padding:8px 14px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; }
@@ -207,6 +212,10 @@
     <div class="row"><label>Material</label><select id="selMaterial"></select></div>
     <div class="row"><label>Thickness</label><input type="number" id="inThick" step="any"> <span class="u-len">in</span></div>
     <div class="row"><label>Cut-through</label><input type="number" id="inCutThrough" step="0.005" value="0"> <span class="u-len">in</span></div>
+    <div class="row"><label><input type="checkbox" id="chkDrop"> Drop</label><span class="muted" id="dropInfo" style="font-size:11px"></span></div>
+    <div class="row"><label>Drop size</label><input type="number" id="inDropW" step="any" style="width:70px"> <span class="muted">&times;</span> <input type="number" id="inDropH" step="any" style="width:70px"> <span class="u-len">in</span></div>
+    <div class="row"><label>Drop at</label><input type="number" id="inDropX" step="any" style="width:70px"> <span class="muted">,</span> <input type="number" id="inDropY" step="any" style="width:70px"> <span class="u-len">in</span> <button class="small" id="btnDropFit" title="Set the drop to the selected part's box">Fit</button> <button class="small" id="btnDropClear" title="Remove the drop altogether">Clear</button></div>
+    <p class="muted" style="font-size:11px">The offcut on the bed, drawn in amber. It is a setting, not a part - clicking it on the drawing selects nothing and <span class="kbd">Del</span> does not reach it. Untick <b>Drop</b> to hide it, <b>Clear</b> to remove it. The machine still works to the bed, so no program changes - but <span class="kbd">Ctrl</span>+numpad <b>1 3 7 9</b> brings the selection to a corner of the drop instead of the bed.</p>
     <div class="row"><label>Snap</label><select id="selSnap"><option value="0">off (free)</option><option value="0.001" selected>0.001</option><option value="0.005">0.005</option><option value="0.01">0.01</option><option value="0.015625">1/64</option><option value="0.03125">1/32</option><option value="0.0625">1/16</option><option value="0.125">1/8</option><option value="0.25">1/4</option><option value="0.5">1/2</option><option value="1">1</option></select></div>
     <div class="row"><label><input type="checkbox" id="chkPaths" checked> Toolpaths</label><label><input type="checkbox" id="chkKerf"> Kerf</label></div>
     <div class="row"><label><input type="checkbox" id="chkCentres" checked> Centre marks</label><label><input type="checkbox" id="chkPtNums" checked> Point numbers</label><label><input type="checkbox" id="chkSizes" checked> Size labels</label></div>
@@ -332,6 +341,7 @@
           <option value="direct">Single keys — one key, no Enter</option>
         </select><button class="small" id="keyReset">Restore defaults</button></div>
         <div class="row"><label><input type="checkbox" id="keyAuto" checked> Run a typed shortcut without Enter</label><span class="muted">at once if nothing longer starts the same way, otherwise after a short pause</span></div>
+        <div class="row"><label>That pause</label><input type="number" id="keyPause" step="25" min="60" max="2000" style="width:80px"> ms <span class="muted">how long R waits in case RO or REC is coming. Lower is snappier; too low and a slower typist gets a rectangle instead of a rotate.</span></div>
         <p class="muted" style="font-size:11px">Type a command and press <span class="kbd">Enter</span> or
           <span class="kbd">Space</span>; <span class="kbd">Esc</span> clears it. Space still pans while nothing
           is typed, and Enter still finishes a polyline. Several aliases can share a command — separate them
