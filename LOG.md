@@ -5,7 +5,7 @@ Each entry names the commit so anything here can be found in `git log`.
 
 ---
 
-## Moving a cut grid about, and a drop on the bed  (1e7312e)
+## Moving a cut grid about, and a drop on the bed  (cc85e46)
 
 ### Added, same round
 - **A polygon snaps shut on its first point.** Closing meant clicking within 4
