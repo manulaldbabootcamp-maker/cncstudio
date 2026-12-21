@@ -5,6 +5,32 @@ Each entry names the commit so anything here can be found in `git log`.
 
 ---
 
+## The default profile was a test fixture  (5b4a839)
+
+### Fixed
+- **A fresh install posted for the 2023 sample machine, not for the router.**
+  `PO.DEFAULT_MACHINE` exists to reproduce `Sides_manav.tap` byte for byte and
+  is a test fixture; `PO.ENROUTE_CURRENT` is the machine as the driver is set up
+  now. The app defaulted to the fixture, so a posted job rapided to an absolute
+  safe Z of 1.1875 and plunged the whole way to full depth at F20 with no
+  lead-in, then went straight to F217 with the cutter fully buried - a burnt
+  entry mark and a bit that walks for the first half inch. Comparing a shop file
+  against EnRoute's own output for the same parts showed both symptoms, and both
+  come from that one setting: EnRoute lifts 0.35 (Z Lift 0.1 above 1/4 stock)
+  and ramps on for 1 in. The default is now `ENROUTE_CURRENT`.
+  - Changing the default alone would have fixed nothing already installed:
+    `loadSettings()` merges saved settings OVER the defaults, and every machine
+    has the old profile sitting in `localStorage`. Settings now carry
+    `settingsV` and `migrate()` moves them once, on load. It replaces the
+    profile ONLY where it is still the old default untouched - `zLift` blank,
+    no ramp, `safeZ` 1.1875, both format boxes off - so a machine somebody has
+    deliberately set up keeps what it has. Bed size and line ending are never
+    taken from the preset. A log line records it when it fires.
+  - `DEFAULT_MACHINE` stays, and stays reachable from the **Legacy** preset.
+    The byte-identical goal needs something to be identical to.
+
+---
+
 ## Moving a cut grid about, and a drop on the bed  (cc85e46)
 
 ### Added, same round
