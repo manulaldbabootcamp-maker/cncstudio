@@ -6,7 +6,11 @@
 
   // ---------- settings (persisted) ----------
   const DEFAULT_SETTINGS = {
-    machine: { ...PO.DEFAULT_MACHINE },
+    /* The machine as it is configured now. PO.DEFAULT_MACHINE reproduces the
+       2023 sample file and is a test fixture; it is reachable from the Legacy
+       preset, but it is not what the router in the shop expects. */
+    machine: { ...PO.ENROUTE_CURRENT },
+    settingsV: 2,
     tools: PO.DEFAULT_TOOLS.map(t => ({ ...t })),
     materials: PO.DEFAULT_MATERIALS.map(m => ({ ...m })),
     units: 'in',
@@ -27,10 +31,11 @@
     ui: { anchor: 1 },
   };
   let S = loadSettings();
+  saveSettings();   // keep the migration above from running again on every launch
   function loadSettings() {
     try {
       const j = JSON.parse(localStorage.getItem('cncstudio.settings') || 'null');
-      if (j) return {
+      if (j) return migrate({
         ...DEFAULT_SETTINGS, ...j,
         machine: { ...DEFAULT_SETTINGS.machine, ...(j.machine || {}) },
         tabs: { ...DEFAULT_SETTINGS.tabs, ...(j.tabs || {}) },
@@ -38,9 +43,26 @@
         ui: { ...DEFAULT_SETTINGS.ui, ...(j.ui || {}) },
         laser: { ...DEFAULT_SETTINGS.laser, ...(j.laser || {}) },
         snap: { ...DEFAULT_SETTINGS.snap, ...(j.snap || {}), types: { ...DEFAULT_SETTINGS.snap.types, ...((j.snap || {}).types || {}) } },
-      };
+      });
     } catch (e) { LOG.warn('Could not read saved settings, using defaults', e); }
     return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  }
+  /* Settings saved before v2 carry a machine block copied from the old default,
+     which is the 2023 sample profile: absolute safe Z, no ramp. The profile is
+     replaced only when it is still that profile untouched - a machine someone
+     has deliberately set up keeps what it has, and bed size and line ending are
+     the shop's, not the preset's. */
+  function migrate(s) {
+    if ((s.settingsV || 1) >= 2) return s;
+    s.settingsV = 2;
+    const m = s.machine || {};
+    const untouched = m.zLift == null && !(m.leadIn > 0) && Math.abs((m.safeZ || 0) - 1.1875) < 1e-9
+      && !m.creationDate && !m.spindleInToolChange;
+    if (!untouched) return s;
+    const { bedW, bedH, eol } = m;
+    s.machine = { ...PO.ENROUTE_CURRENT, bedW, bedH, eol };
+    LOG.action('Machine profile moved to ' + PO.ENROUTE_CURRENT.name + ' - the old default only reproduced the 2023 sample file');
+    return s;
   }
   function saveSettings() { try { localStorage.setItem('cncstudio.settings', JSON.stringify(S)); } catch (e) { } }
 
